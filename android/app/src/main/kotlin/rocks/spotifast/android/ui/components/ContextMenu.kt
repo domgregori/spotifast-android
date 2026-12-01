@@ -263,6 +263,7 @@ fun RecentEntryContextMenu(
     onRemove: () -> Unit,
     onPlay: () -> Unit,
     onAddToQueue: () -> Unit,
+    onShare: () -> Unit,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState()) {
         Column(modifier = Modifier.navigationBarsPadding()) {
@@ -297,6 +298,13 @@ fun RecentEntryContextMenu(
                     imageVector = Icons.Filled.PushPin,
                     contentDescription = null,
                     tint = if (pinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            MenuRow(label = "Share", onClick = { onShare(); onDismiss() }) {
+                Icon(
+                    imageVector = Icons.Filled.Share,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             MenuRow(label = "Remove", onClick = { onRemove(); onDismiss() }) {

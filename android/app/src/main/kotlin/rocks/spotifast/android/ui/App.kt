@@ -455,6 +455,9 @@ private fun ConnectedApp(username: String) {
                 onRemove = { SpotifyCore.removeRecentEntry(menuEntry) },
                 onPlay = { SpotifyCore.playRecentEntry(menuEntry) },
                 onAddToQueue = { SpotifyCore.queueRecentEntry(menuEntry) },
+                onShare = {
+                    shareUri(context, "spotify:${menuEntry.kind.name.lowercase()}:${menuEntry.id}", menuEntry.name)
+                },
             )
         }
 
