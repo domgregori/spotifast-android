@@ -379,10 +379,6 @@ struct LikedSongsPage {
     /// Pages received since the cache was last written, so a long backfill
     /// does not rewrite a growing file on every page.
     pages_since_store: u32,
-    /// A refresh from the top is in progress: pages collect here and swap in
-    /// when the last one arrives, so an out-of-date list stays on screen
-    /// instead of shrinking to one page.
-    refresh: Option<Vec<SavedTrack>>,
     /// A complete cache is being checked against the newest page only: if the
     /// top has not moved, the whole list is still current and nothing is
     /// rebuilt.
@@ -717,7 +713,6 @@ impl CoreHandle {
             total: 0,
             refreshed_at: 0,
             pages_since_store: 0,
-            refresh: None,
             verify: false,
         });
         // The cache answers first; the page request follows it, so reopening
@@ -762,9 +757,7 @@ impl CoreHandle {
             .lock()
             .unwrap()
             .as_ref()
-            // A background refresh of a stale cache is already fetching every
-            // page; a second chain would double it.
-            .filter(|page| page.refresh.is_none() && !page.verify)
+            .filter(|page| !page.verify)
             .and_then(|page| page.next_offset.map(|offset| (offset, page.generation)));
         if let Some((offset, generation)) = next {
             self.backend
@@ -779,9 +772,7 @@ impl CoreHandle {
         {
             let mut guard = self.liked_songs_page.lock().unwrap();
             let Some(page) = guard.as_mut() else { return };
-            // A stale cache is already being rebuilt page by page; marking it
-            // for continuation would chain a second copy of every page.
-            if page.refresh.is_some() || page.verify {
+            if page.verify {
                 return;
             }
             page.auto_continue = true;
@@ -793,10 +784,51 @@ impl CoreHandle {
     /// via `on_track_saved`.
     pub fn set_track_saved(&self, uri: String, saved: bool) {
         self.backend.lock().unwrap().api(ApiRequest::SetSaved {
-            uris: vec![uri],
+            uris: vec![uri.clone()],
             saved,
         });
-        self.mark_liked_cache_stale();
+        if saved {
+            // The next open's newest-page check folds the new row in.
+            self.mark_liked_cache_stale();
+        } else {
+            self.remove_liked_cache_row(&uri);
+        }
+    }
+
+    /// Drops one unliked row from the stored list. Only a complete list is
+    /// patched: a partial one's offsets would not hold after a removal, so it
+    /// just goes stale and is reconciled by "Load all".
+    fn remove_liked_cache_row(&self, uri: &str) {
+        let mut guard = self.liked_songs_page.lock().unwrap();
+        let Some(page) = guard.as_mut() else { return };
+        if page.next_offset.is_some() {
+            page.refreshed_at = 0;
+            return;
+        }
+        let Some(account_id) = page.account_id.clone() else {
+            return;
+        };
+        let before = page.items.len();
+        page.items.retain(|saved| saved.track.uri != uri);
+        if page.items.len() == before {
+            return;
+        }
+        page.total = page
+            .total
+            .saturating_sub((before - page.items.len()) as u32);
+        page.refreshed_at = now_seconds();
+        let cache = LikedCache::from_parts(
+            account_id,
+            page.items.clone(),
+            page.total,
+            page.next_offset,
+            page.refreshed_at,
+        );
+        drop(guard);
+        self.backend
+            .lock()
+            .unwrap()
+            .send(Command::StoreLikedSongsCache(cache));
     }
 
     /// Asks whether `uri` is already saved; the answer arrives via
@@ -1918,7 +1950,6 @@ impl CoreHandle {
                                     let Ok(response) = result else {
                                         // A failed page leaves what is shown standing, and "Load more"/
                                         // "Load all" can simply be tried again.
-                                        page.refresh = None;
                                         page.verify = false;
                                         continue;
                                     };
@@ -1951,32 +1982,69 @@ impl CoreHandle {
                                             }
                                             continue;
                                         }
-                                        // The top moved or the count did: the list is
-                                        // out of date, so rebuild it whole.
-                                        page.refresh = Some(Vec::new());
-                                    }
-                                    if let Some(refresh) = page.refresh.as_mut() {
-                                        // A refresh collects whole and swaps in at the end, so the visible
-                                        // list never shrinks to one page while it is being rebuilt.
-                                        page.total = response.total;
-                                        page.next_offset = response.next_offset();
-                                        refresh.extend(response.items);
-                                        let next = page.next_offset;
-                                        if next.is_some() {
+                                        // Liked Songs is newest-first, so new likes
+                                        // show up as a prefix of the fresh page; count
+                                        // how many of the cached rows it still covers.
+                                        let cached_items = page.items.clone();
+                                        let fresh = &response.items;
+                                        let overlap = (0..fresh.len().min(cached_items.len()))
+                                            .rev()
+                                            .find(|&k| {
+                                                fresh[fresh.len() - k..]
+                                                    .iter()
+                                                    .zip(cached_items[..k].iter())
+                                                    .all(|(a, b)| a.track.uri == b.track.uri)
+                                            })
+                                            .unwrap_or(0);
+                                        let added = fresh.len() as u32 - overlap as u32;
+                                        if overlap > 0 && response.total == page.total + added {
+                                            // The page is the cached top plus the new
+                                            // likes: fold them in now instead of
+                                            // refetching the whole library over a couple
+                                            // of minutes.
+                                            // The fresh page's tail overlaps the cached
+                                            // prefix by exactly [overlap] rows; keeping
+                                            // them twice would hand the list duplicate
+                                            // keys, which Compose refuses to draw.
+                                            let mut merged = fresh.clone();
+                                            merged.extend(cached_items.into_iter().skip(overlap));
+                                            page.items = merged;
+                                            page.total = response.total;
+                                            page.refreshed_at = now_seconds();
+                                            page.pages_since_store = 0;
+                                            let rows: Vec<TrackEntry> =
+                                                page.items.iter().map(liked_entry).collect();
+                                            let total = page.total;
+                                            let store = page.account_id.clone().map(|account_id| {
+                                                LikedCache::from_parts(
+                                                    account_id,
+                                                    page.items.clone(),
+                                                    page.total,
+                                                    page.next_offset,
+                                                    page.refreshed_at,
+                                                )
+                                            });
                                             drop(guard);
-                                            if let Some(next) = next {
-                                                backend.lock().unwrap().api(ApiRequest::SavedTracks {
-                                                    offset: next,
-                                                    generation,
-                                                });
+                                            if let Ok(json) = serde_json::to_string(&rows) {
+                                                listener.on_liked_songs(json, false, total, true);
+                                            }
+                                            if let Some(cache) = store {
+                                                backend
+                                                    .lock()
+                                                    .unwrap()
+                                                    .send(Command::StoreLikedSongsCache(cache));
                                             }
                                             continue;
                                         }
-                                        page.items = page.refresh.take().unwrap_or_default();
+                                        // Not a clean prefix: removals or a reshuffle
+                                        // beyond what one page can tell. The list stays
+                                        // as it is, because rebuilding ten thousand rows
+                                        // on its own is exactly what this check is here
+                                        // to avoid; "Load all" reconciles it when asked.
+                                        // The count follows the live answer so the header
+                                        // stays honest.
+                                        page.total = response.total;
                                         page.refreshed_at = now_seconds();
-                                        page.pages_since_store = 0;
-                                        let rows: Vec<TrackEntry> = page.items.iter().map(liked_entry).collect();
-                                        let total = page.total;
                                         let store = page.account_id.clone().map(|account_id| {
                                             LikedCache::from_parts(
                                                 account_id,
@@ -1987,15 +2055,15 @@ impl CoreHandle {
                                             )
                                         });
                                         drop(guard);
-                                        if let Ok(json) = serde_json::to_string(&rows) {
-                                            listener.on_liked_songs(json, false, total, true);
-                                        }
                                         if let Some(cache) = store {
-                                            backend.lock().unwrap().send(Command::StoreLikedSongsCache(cache));
+                                            backend
+                                                .lock()
+                                                .unwrap()
+                                                .send(Command::StoreLikedSongsCache(cache));
                                         }
                                         continue;
                                     }
-                                    // No refresh: a page from the top starts the list over; every other
+                                    // A page from the top starts the list over; every other
                                     // page continues it.
                                     let replace = offset == 0;
                                     if replace {

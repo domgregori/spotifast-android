@@ -2047,6 +2047,12 @@ object SpotifyCore {
     fun setLiked(uri: String, liked: Boolean) {
         if (_likedTracks.value[uri] == liked) return
         _likedTracks.value = _likedTracks.value + (uri to liked)
+        if (!liked) {
+            // The Liked Songs list drops the row at once; the stored cache
+            // follows through setTrackSaved's own removal.
+            val rows = _tracks.value[LIKED_SONGS_ID].orEmpty()
+            _tracks.value = _tracks.value + (LIKED_SONGS_ID to rows.filterNot { it.uri == uri })
+        }
         handle?.setTrackSaved(uri, liked)
         appContext?.let { vibrateTick(it) }
     }
