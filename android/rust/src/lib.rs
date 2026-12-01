@@ -1493,14 +1493,15 @@ impl CoreHandle {
                                 }
                                 let rows: Vec<TrackEntry> = page.items.iter().map(liked_entry).collect();
                                 let total = page.total;
-                                let fresh = page.refreshed_at > 0
-                                    && now_seconds() - page.refreshed_at
-                                        <= spotifast_core::liked::FRESH_SECONDS;
                                 // A complete cache is checked against its newest
-                                // page, which is one request instead of the whole
-                                // list; an older, partial cache is left as it is,
-                                // because "Load all" is what resumes it.
-                                page.verify = !fresh && cached && page.next_offset.is_none();
+                                // page on every open: one request tells whether the
+                                // newest fifty and the count still match, and only a
+                                // difference rebuilds the whole list. Liked Songs
+                                // gains tracks regularly and new ones always land at
+                                // the top, so the newest page is the whole story. A
+                                // partial cache is left as it is, because "Load all"
+                                // is what resumes it.
+                                page.verify = cached && page.next_offset.is_none();
                                 let fetch = !cached || page.verify;
                                 let has_more = page.next_offset.is_some();
                                 let generation = page.generation;
@@ -1509,9 +1510,8 @@ impl CoreHandle {
                                     // The cached list replaces whatever is shown.
                                     listener.on_liked_songs(json, has_more, total, true);
                                 }
-                                // A missing cache fetches the first page; a stale
-                                // complete one fetches only the page it compares
-                                // against. A fresh cache costs nothing at all.
+                                // A missing cache fetches the first page; a complete
+                                // one fetches only the page it compares against.
                                 if fetch {
                                     backend.lock().unwrap().api(ApiRequest::SavedTracks {
                                         offset: 0,
