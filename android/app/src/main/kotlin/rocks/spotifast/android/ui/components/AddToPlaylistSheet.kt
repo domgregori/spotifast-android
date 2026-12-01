@@ -18,6 +18,9 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -35,6 +38,15 @@ import rocks.spotifast.android.TrackItem
 @Composable
 fun AddToPlaylistSheet(track: TrackItem, onDismiss: () -> Unit) {
     val library by SpotifyCore.library.collectAsState()
+    var query by remember { mutableStateOf("") }
+
+    // A long library makes the sheet its own search: the filter is local, so
+    // every keystroke narrows the list without a network round trip.
+    val filtered = remember(library, query) {
+        val needle = query.trim()
+        if (needle.isEmpty()) library
+        else library.filter { it.name.contains(needle, ignoreCase = true) }
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState()) {
         Text(
@@ -44,6 +56,12 @@ fun AddToPlaylistSheet(track: TrackItem, onDismiss: () -> Unit) {
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
         )
+        SpotifySearchField(
+            value = query,
+            onValueChange = { query = it },
+            placeholder = "Find a playlist",
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        )
         if (library.isEmpty()) {
             Text(
                 text = "No playlists yet.",
@@ -51,9 +69,16 @@ fun AddToPlaylistSheet(track: TrackItem, onDismiss: () -> Unit) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp),
             )
+        } else if (filtered.isEmpty()) {
+            Text(
+                text = "No playlists match \"$query\".",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp),
+            )
         }
         LazyColumn(modifier = Modifier.navigationBarsPadding()) {
-            items(library, key = { it.id }) { playlist ->
+            items(filtered, key = { it.id }) { playlist ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
