@@ -639,6 +639,9 @@ object SpotifyCore {
     /** Held for the life of the process: the system only keeps a weak one. */
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
+    /** Held for the life of the process, like [networkCallback]. */
+    private var audioDeviceCallback: android.media.AudioDeviceCallback? = null
+
     private val _queue = MutableStateFlow<List<TrackItem>>(emptyList())
     val queue: StateFlow<List<TrackItem>> = _queue.asStateFlow()
 
@@ -1425,6 +1428,32 @@ object SpotifyCore {
         applyReachability()
     }
 
+    /// Pauses local playback when a connected output (headphones, a
+    /// Bluetooth or USB speaker) is removed while it is playing. The system
+    /// would happily re-route the stream to the phone speaker, which is
+    /// exactly the surprise this removes; playback on another Connect device
+    /// is left alone.
+    private fun watchAudioDevices(context: Context) {
+        if (audioDeviceCallback != null) return
+        val manager = context.getSystemService(android.media.AudioManager::class.java) ?: return
+        val callback = object : android.media.AudioDeviceCallback() {
+            override fun onAudioDevicesRemoved(removed: Array<android.media.AudioDeviceInfo>) {
+                if (removed.none { it.isSink }) return
+                // The offline player is already known to be playing here, so
+                // toggle is a pause.
+                if (offlinePlayer?.isActive == true && offlinePlayer?.isPlaying == true) {
+                    offlinePlayer?.toggle()
+                    return
+                }
+                if (engineState?.phase == PlaybackPhase.Playing) {
+                    handle?.togglePlayback()
+                }
+            }
+        }
+        audioDeviceCallback = callback
+        manager.registerAudioDeviceCallback(callback, android.os.Handler(android.os.Looper.getMainLooper()))
+    }
+
     fun init(context: Context) {
         appContext = context.applicationContext
         ListenBrainz.init(context)
@@ -1465,6 +1494,10 @@ object SpotifyCore {
             // exists; without this an offline moment looks like a broken
             // Spotify and the engine keeps retrying.
             watchNetwork(context.applicationContext)
+            // Pause when the output the music was playing through goes away:
+            // unplugging headphones or a speaker must not dump the stream on
+            // the phone's own speaker instead.
+            watchAudioDevices(context.applicationContext)
             // The pinned set lives on disk, so the downloads the user made in
             // an earlier run must be asked for rather than assumed.
             handle?.requestDownloads()
